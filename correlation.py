@@ -2,6 +2,7 @@
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Optional
 
 
@@ -620,3 +621,377 @@ class ExclusiveCorrelator:
                 seq = db.execute('SELECT seq FROM x_right WHERE id=?', (rid,)).fetchone()[0]
                 blocking.add(seq)
         return blocking
+
+
+# ---------------------------------------------------------------------------
+# Clock-skew join: a batch of complete events related through one unknown
+# rational affine clock G(t) = a*t + b, with 1/2 <= a <= 2.
+# ---------------------------------------------------------------------------
+
+CLOCK_MAX_EVENTS = 32
+CLOCK_MAX_ANCHORS = 8
+CLOCK_MAX_OPTIONS = 8
+CLOCK_MAX_ANSWERS = 8
+
+
+def _clock_event_batch(items, side):
+    try:
+        values = tuple(items)
+    except TypeError as exc:
+        raise ValueError(f'{side} events must be an iterable of (id, tick)') from exc
+    if len(values) > CLOCK_MAX_EVENTS:
+        raise ValueError(f'{side} events may contain at most {CLOCK_MAX_EVENTS} items')
+
+    normalized = []
+    seen_ids = set()
+    for item in values:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError(f'each {side} event must be a (id, tick) pair')
+        event_id, tick = item
+        _event_id(event_id)
+        _tick63(tick)
+        if event_id in seen_ids:
+            raise ValueError(f'duplicate {side} event id: {event_id!r}')
+        seen_ids.add(event_id)
+        normalized.append((event_id, tick))
+    return tuple(normalized)
+
+
+def _clock_anchor_batch(items):
+    try:
+        values = tuple(items)
+    except TypeError as exc:
+        raise ValueError('anchors must be an iterable of (t, lo, hi) triples') from exc
+    if not 1 <= len(values) <= CLOCK_MAX_ANCHORS:
+        raise ValueError('there must be 1..8 clock anchors')
+
+    normalized = []
+    for item in values:
+        if not isinstance(item, (tuple, list)) or len(item) != 3:
+            raise ValueError('each anchor must be a (t, lo, hi) triple')
+        t, lo, hi = item
+        _tick63(t)
+        _tick63(lo)
+        _tick63(hi)
+        if lo > hi:
+            raise ValueError('anchor lower bound must not exceed upper bound')
+        normalized.append((t, lo, hi))
+    return tuple(normalized)
+
+
+def _clock_option_batch(options):
+    try:
+        values = tuple(options)
+    except TypeError as exc:
+        raise ValueError('calibration options must be an iterable of (t, h) pairs') from exc
+    if not 1 <= len(values) <= CLOCK_MAX_OPTIONS:
+        raise ValueError('there must be 1..8 calibration options')
+
+    normalized = []
+    seen = set()
+    for item in values:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError('each calibration option must be a (t, h) pair')
+        t, h = item
+        _tick63(t)
+        _tick63(h)
+        option = (t, h)
+        if option in seen:
+            raise ValueError('calibration options must be distinct (t, h) pairs')
+        seen.add(option)
+        normalized.append(option)
+    return tuple(normalized)
+
+
+def _linear_feasible(constraints):
+    """Check existence of rational (a, b) for integer linear constraints.
+
+    Each constraint is ``(A, B, C, strict)`` and means
+    ``A*a + B*b + C >= 0``; with ``strict=True`` it means ``> 0``.
+    Fourier-Motzkin elimination removes ``b`` using integer scaling.  The
+    remaining one-dimensional rational interval is intersected exactly, so
+    large int64-scale values do not go through floating point.
+    """
+    a_constraints = []
+    positive_b = []  # (A, C, strict, B), B > 0
+    negative_b = []  # (A, C, strict, B), B < 0
+
+    for raw_a, raw_b, raw_c, strict in constraints:
+        a_coef = int(raw_a)
+        b_coef = int(raw_b)
+        c_coef = int(raw_c)
+        strict = bool(strict)
+        if b_coef == 0:
+            a_constraints.append((a_coef, c_coef, strict))
+        elif b_coef > 0:
+            positive_b.append((a_coef, c_coef, strict, b_coef))
+        else:
+            negative_b.append((a_coef, c_coef, strict, b_coef))
+
+    # Eliminate b from every opposite-sign pair.  Both multipliers are
+    # positive, so strict/closed semantics are preserved.
+    for pos_a, pos_c, pos_strict, pos_b in positive_b:
+        for neg_a, neg_c, neg_strict, neg_b in negative_b:
+            pos_scale = -neg_b
+            neg_scale = pos_b
+            a_constraints.append((
+                pos_scale * pos_a + neg_scale * neg_a,
+                pos_scale * pos_c + neg_scale * neg_c,
+                pos_strict or neg_strict,
+            ))
+
+    low = None  # (Fraction, strict): a >= value or a > value
+    high = None  # (Fraction, strict): a <= value or a < value
+    for coef_a, coef_c, strict in a_constraints:
+        if coef_a == 0:
+            if strict:
+                if coef_c <= 0:
+                    return False
+            elif coef_c < 0:
+                return False
+            continue
+
+        boundary = Fraction(-coef_c, coef_a)
+        if coef_a > 0:
+            candidate = (boundary, strict)
+            if low is None or boundary > low[0]:
+                low = candidate
+            elif boundary == low[0] and strict:
+                low = (boundary, True)
+        else:
+            candidate = (boundary, strict)
+            if high is None or boundary < high[0]:
+                high = candidate
+            elif boundary == high[0] and strict:
+                high = (boundary, True)
+
+    if low is None or high is None:
+        return True
+
+    low_value, low_strict = low
+    high_value, high_strict = high
+    if low_value < high_value:
+        return True
+    if low_value > high_value:
+        return False
+    # At equality the single point works only when both endpoint relations
+    # are closed.
+    return not (low_strict or high_strict)
+
+
+def _clock_base_constraints(anchors):
+    # 1/2 <= a <= 2, expressed with integer coefficients.
+    constraints = [(2, 0, -1, False), (-1, 0, 2, False)]
+    for t, lo, hi in anchors:
+        # lo <= t*a + b
+        constraints.append((t, 1, -lo, False))
+        # t*a + b <= hi
+        constraints.append((-t, -1, hi, False))
+    return constraints
+
+
+def _clock_published(constraints, lefts, rights, radius):
+    """Return the Pair outcomes that are forced over every feasible clock."""
+    # A positive slope preserves right-tick order.  At one tick, equal
+    # deviations are broken by the lexicographically smallest event ID.
+    best_id_at_tick = {}
+    for right_id, right_tick in rights:
+        current = best_id_at_tick.get(right_tick)
+        if current is None or right_id < current:
+            best_id_at_tick[right_tick] = right_id
+    groups = tuple(sorted(best_id_at_tick.items()))  # ((tick, id), ...)
+
+    published = []
+    for left_id, left_tick in lefts:
+        possible = set()
+        group_count = len(groups)
+
+        if group_count == 0:
+            possible.add(Pair(left_id, None))
+        else:
+            def feasible(extra_constraints):
+                return _linear_feasible(constraints + extra_constraints)
+
+            first_tick, first_id = groups[0]
+            last_tick, last_id = groups[-1]
+
+            # All mapped right times are at or after L: group 0 is nearest.
+            if feasible([
+                (first_tick, 1, -left_tick, False),       # G(r0) >= L
+                (-first_tick, -1, left_tick + radius, False),  # G(r0) <= L+R
+            ]):
+                possible.add(Pair(left_id, first_id))
+            if feasible([
+                (first_tick, 1, -(left_tick + radius), True),  # G(r0) > L+R
+            ]):
+                possible.add(Pair(left_id, None))
+
+            # All mapped right times are at or before L: the last group is
+            # nearest on that side.
+            if feasible([
+                (-last_tick, -1, left_tick, False),        # L >= G(rlast)
+                (last_tick, 1, radius - left_tick, False),  # G(rlast) >= L-R
+            ]):
+                possible.add(Pair(left_id, last_id))
+            if feasible([
+                (-last_tick, -1, left_tick - radius, True),  # L-R > G(rlast)
+            ]):
+                possible.add(Pair(left_id, None))
+
+            # L lies between adjacent distinct right-tick groups q and q+1.
+            for q in range(group_count - 1):
+                q_tick, q_id = groups[q]
+                s_tick, s_id = groups[q + 1]
+
+                in_interval = [
+                    (-q_tick, -1, left_tick, False),       # L >= G(rq)
+                    (s_tick, 1, -left_tick, False),        # G(rs) >= L
+                ]
+
+                # Predecessor q is selected: it is inside the radius and its
+                # distance is no greater than the successor's.  At equality
+                # the earlier right tick wins.
+                q_selected = in_interval + [
+                    (q_tick, 1, radius - left_tick, False),  # G(rq) >= L-R
+                    (q_tick + s_tick, 2, -2 * left_tick, False),
+                    # G(rq) + G(rs) >= 2L  <=>  d_q <= d_s
+                ]
+                if feasible(q_selected):
+                    possible.add(Pair(left_id, q_id))
+
+                # Successor s is selected only when strictly closer; an
+                # equidistant tie is resolved in favor of earlier q.
+                s_selected = in_interval + [
+                    (-s_tick, -1, left_tick + radius, False),  # G(rs) <= L+R
+                    (-(q_tick + s_tick), -2, 2 * left_tick, True),
+                    # 2L > G(rq) + G(rs)  <=>  d_s < d_q
+                ]
+                if feasible(s_selected):
+                    possible.add(Pair(left_id, s_id))
+
+                # Both adjacent candidates are outside the closed radius;
+                # every farther right event is then outside as well.
+                unmatched = [
+                    (-q_tick, -1, left_tick - radius, True),  # L-R > G(rq)
+                    (s_tick, 1, -(left_tick + radius), True),  # G(rs) > L+R
+                ]
+                if feasible(unmatched):
+                    possible.add(Pair(left_id, None))
+
+        if len(possible) == 1:
+            published.append(next(iter(possible)))
+
+    return tuple(sorted(published, key=lambda pair: pair.event))
+
+
+class ClockJoin:
+    """Cross-clock nearest-neighbor join whose affine clock is uncertain.
+
+    The batch is complete: every supplied left and right event is considered
+    together.  A Pair is published only when the per-left deterministic choice
+    is identical for every rational affine clock satisfying all anchors and
+    accepted calibration answers.
+    """
+
+    def __init__(self, left, right, radius, anchors):
+        if type(radius) is not int or not 0 <= radius <= MAX:
+            raise ValueError('expected a nonnegative int64 radius')
+        self.radius = radius
+        self.lefts = _clock_event_batch(left, 'left')
+        self.rights = _clock_event_batch(right, 'right')
+        self.anchors = _clock_anchor_batch(anchors)
+
+        self._constraints = _clock_base_constraints(self.anchors)
+        if not _linear_feasible(self._constraints):
+            raise ValueError('clock anchors are contradictory')
+
+        self._results = _clock_published(
+            self._constraints, self.lefts, self.rights, self.radius)
+        self._accepted_answers = 0
+
+    def results(self):
+        """Return all forced Pair results, sorted by left event ID."""
+        return self._results
+
+    def calibrate(self, options, measure):
+        """Choose one binary probe, call ``measure`` once, and apply answer.
+
+        The probe maximizing the worst-case number of newly publishable pairs
+        is selected; ties use lexicographically smallest ``(t, h)``.
+        The callback is invoked exactly once.  Invalid or contradictory
+        answers leave all constraints and published results unchanged.
+        """
+        if not callable(measure):
+            raise ValueError('measure must be callable')
+        if self._accepted_answers >= CLOCK_MAX_ANSWERS:
+            raise ValueError('at most 8 calibration answers are accepted per ClockJoin')
+
+        candidates = _clock_option_batch(options)
+        old_ids = {pair.event for pair in self._results}
+
+        chosen = None
+        chosen_worst = -1
+        chosen_branch_results = None
+
+        # candidates are already validated, but sort explicitly so the strict
+        # greater-than update below implements lexicographic tie breaking.
+        for option in sorted(candidates, key=lambda item: (item[0], item[1])):
+            probe_t, threshold = option
+            branch_results = {}
+            worst_new = None
+
+            for answer in (True, False):
+                if answer:
+                    # G(t) < h
+                    extra = [(-probe_t, -1, threshold, True)]
+                else:
+                    # Negation of G(t) < h is G(t) >= h on the real line.
+                    extra = [(probe_t, 1, -threshold, False)]
+
+                branch_constraints = self._constraints + extra
+                if not _linear_feasible(branch_constraints):
+                    continue
+
+                branch_published = _clock_published(
+                    branch_constraints, self.lefts, self.rights, self.radius)
+                new_count = sum(
+                    1 for pair in branch_published if pair.event not in old_ids)
+                branch_results[answer] = branch_published
+                if worst_new is None or new_count < worst_new:
+                    worst_new = new_count
+
+            # Every consistent current clock makes at least one side of a
+            # total-order query feasible.
+            if worst_new is None:
+                raise ValueError('calibration options have no feasible answer')
+
+            if worst_new > chosen_worst:
+                chosen = option
+                chosen_worst = worst_new
+                chosen_branch_results = branch_results
+
+        answer = measure(chosen[0], chosen[1])
+        if type(answer) is not bool:
+            raise ValueError('calibration measure must return a Python bool')
+
+        if answer is True:
+            answer_constraint = [(-chosen[0], -1, chosen[1], True)]
+        else:
+            answer_constraint = [(chosen[0], 1, -chosen[1], False)]
+
+        new_constraints = self._constraints + answer_constraint
+        if not _linear_feasible(new_constraints):
+            raise ValueError('calibration answer contradicts the current clock constraints')
+
+        # Selection already evaluated this exact feasible branch; reuse its
+        # sorted forced results instead of solving the same arrangement twice.
+        new_results = chosen_branch_results.get(answer)
+        if new_results is None:
+            new_results = _clock_published(
+                new_constraints, self.lefts, self.rights, self.radius)
+        added = tuple(pair for pair in new_results if pair.event not in old_ids)
+
+        self._constraints = new_constraints
+        self._results = new_results
+        self._accepted_answers += 1
+        return chosen, added

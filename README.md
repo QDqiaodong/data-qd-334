@@ -42,6 +42,35 @@ removed: it cannot pass an un-ingested header, a right event inside an unsealed
 component, or a sealed-component right that can still match a left without a
 public result in some optimum allocation.
 
+## Uncertain cross-clock joins and calibration
+
+`ClockJoin(left, right, radius, anchors)` performs one batch-level join when the
+right clock is related to the left clock by an unknown rational affine map
+`G(t) = a*t + b` with `1/2 <= a <= 2`. Each side has at most 32 unique
+`(id, tick)` events; ticks and the radius use the same nonnegative int64 rules
+as the legacy correlator. Anchors are 1–8 `(t, lo, hi)` constraints
+`lo <= G(t) <= hi`; invalid input or an infeasible constraint set raises
+`ValueError`.
+
+For every feasible clock, each left independently chooses the eligible right
+with minimum exact rational deviation. Equidistant choices use the earlier
+right tick and then the smaller right ID. A `Pair` is published only when that
+choice (including explicit `Pair(id, None)`) is the same for every feasible
+clock; otherwise the left remains pending. `results()` returns published
+pairs sorted by left ID. All arithmetic is exact (`fractions.Fraction` via an
+integer Fourier–Motzkin feasibility check), including closed radius and anchor
+boundaries and ticks shifted by `2**53`.
+
+`ClockJoin.calibrate(options, measure)` selects one of 1–8 distinct
+`(t, h)` probes. For each probe it compares the number of additional pairs
+published under each currently feasible answer to `G(t) < h`, maximizes the
+worst-case count, and breaks ties by lexicographically smallest `(t, h)`. It
+then calls `measure(t, h)` exactly once, applies the Boolean answer as a strict
+or closed constraint, and returns `((t, h), newly_published_pairs)`. An
+instance accepts at most eight answers; callback exceptions propagate
+unchanged, while non-Boolean or contradictory answers raise `ValueError` and
+leave the previous constraints and results intact.
+
 ## Run locally
 
 Python 3.9+ with the standard library. The demo uses synthetic event times in SQLite and reopens between arrivals.
